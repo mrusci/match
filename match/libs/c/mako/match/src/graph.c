@@ -1,4 +1,10 @@
+#include <string.h>
 #include <${model_name}_graph.h>
+
+// --- Global debug toggles for MATCH (cluster) node tensor dumping / golden-input replay ---
+#define DUMP_MAIN_TENSORS 0        // 1 = Enable stdout tensor printing for ALL MATCH nodes, 0 = Disable
+#define USE_GOLDEN_INPUT_FOR_MAIN 0 // 1 = Override ALL MATCH node inputs with Golden Ground-Truth, 0 = Runtime inputs
+
 
 // DLTensor declarations
 % for tens_idx in range(max([len(node.inputs)+len(node.outputs) for node in nodes if node.fallback]+[0])):
@@ -227,11 +233,63 @@ int match_${model_name}_run_graph(
     % for node_in in [inp__ for inp__ in node.inputs if inp__.is_constant]:
     ${node_in.name}_data = ${node_in.get_pt};
     % endfor
+    <% mid = node.fn_name.split("_")[-1] %>\
+    <% runtime_inputs = [inp__ for inp__ in node.inputs if not inp__.is_constant] %>\
+    // --- Golden-input mode banner ---
+    // Kept ABOVE the perf-counter window below so it never lands in ${node.name}_perf_cnt,
+    // and gated on GRAPH_DEBUG so a debug=False build is silent. The golden headers are
+    // included here too: they are preprocessor-only, the arrays are consumed further down.
+    #if USE_GOLDEN_INPUT_FOR_MAIN
+        % for inp_idx, node_in in enumerate(runtime_inputs):
+        #include "golden_main_${mid}_input${inp_idx}.h"
+        % endfor
+    #endif
+    #if __${model_name}_GRAPH_DEBUG__
+        #if USE_GOLDEN_INPUT_FOR_MAIN
+            % for inp_idx, node_in in enumerate(runtime_inputs):
+            #if __GOLDEN_MAIN_${mid}_INPUT${inp_idx}_AVAILABLE__
+            printf("[MATCH GRAPH] Mode: GOLDEN INPUT (main_${mid} input ${inp_idx} <- Golden Ground-Truth)\n");
+            #else
+            printf("[MATCH GRAPH] Mode: NO GOLDEN REFERENCE for main_${mid} input ${inp_idx} (keeping runtime value)\n");
+            #endif
+            % endfor
+        #else
+        printf("[MATCH GRAPH] Mode: NON-GOLDEN INPUT (Using Runtime Calculated Inputs for main_${mid})\n");
+        #endif
+    #endif
     #if __${model_name}_GRAPH_PROFILE__
     start = ${target.start_get_timestamp_api}();
     #endif
+    #if DUMP_MAIN_TENSORS
+    // --- Dump Inputs for ${node.fn_name} ---
+    % for inp_idx, node_in in enumerate(runtime_inputs):
+    printf("[MAIN_${mid}_INPUT_${inp_idx}_START]\n");
+    // dumped as raw IEEE-754 bits: printf("%f") rounds to 6 decimal places, which is a
+    // ~5e-7 absolute quantum and destroys every tensor whose values are below ~1.0
+    const uint32_t* m${mid}_in${inp_idx} = (const uint32_t*)(${node_in.get_pt});
+    for (int i = 0; i < ${node_in.elems}; ++i) printf("0x%x\n", (unsigned int)m${mid}_in${inp_idx}[i]);
+    printf("[MAIN_${mid}_INPUT_${inp_idx}_END]\n");
+    % endfor
+    #endif
+
+    // --- Static Toggle between Golden Input and Non-Golden (Calculated) Input ---
+    // Each golden header defines __GOLDEN_MAIN_<mid>_INPUT<idx>_AVAILABLE__ to 1 when it carries
+    // real reference data, or to 0 when no reference dump exists for that tensor. Inputs without
+    // a reference keep their runtime value instead of being overwritten with garbage.
+    // the mode banner and the #includes live above the perf window; only the copy is here
+    #if USE_GOLDEN_INPUT_FOR_MAIN
+        % for inp_idx, node_in in enumerate(runtime_inputs):
+        #if __GOLDEN_MAIN_${mid}_INPUT${inp_idx}_AVAILABLE__
+        // compile-time guard: a short golden array would make the memcpy below read out of bounds
+        typedef char golden_main_${mid}_input${inp_idx}_size_check[
+            (sizeof(golden_main_${mid}_input${inp_idx}) == ${node_in.elems * node_in.dtype.itemsize}) ? 1 : -1];
+        memcpy(${node_in.get_pt}, golden_main_${mid}_input${inp_idx}, ${node_in.elems * node_in.dtype.itemsize});
+        #endif
+        % endfor
+    #endif
+
     if( ${node.fn_name}(
-            % for inp_idx,node_in in enumerate([inp__ for inp__ in node.inputs if not inp__.is_constant]):
+            % for inp_idx,node_in in enumerate(runtime_inputs):
             ${"" if inp_idx==0 else ","}${node_in.get_pt}
             % endfor
             % for tens_out in node.outputs:
@@ -239,6 +297,17 @@ int match_${model_name}_run_graph(
             % endfor
         )
     ) return -1;
+    
+    // --- Dump Output for ${node.name} (${node.fn_name}) ---
+    #if DUMP_MAIN_TENSORS
+    printf("[NODE_${node.node_id}_OUTPUT_START]\n");
+    % for out_idx, tens_out in enumerate(node.outputs):
+    // raw IEEE-754 bits, see the note on the input dump above
+    const uint32_t* node${node.node_id}_out = (const uint32_t*)(${tens_out.get_pt});
+    for (int i = 0; i < ${tens_out.elems}; ++i) printf("0x%x\n", (unsigned int)node${node.node_id}_out[i]);
+    % endfor
+    printf("[NODE_${node.node_id}_OUTPUT_END]\n");
+    #endif
     #ifdef USE_GPIO
     SWITCH_GPIO(gpio_test_1);
     #endif
