@@ -396,12 +396,11 @@ class MatchTVMGraphRuntime:
         for activation_name, activation in activations.items():
             mem_tensor_ = None
             for m_t in mem_tensors:
-                if m_t.name==activation_name:
-                    if not m_t.is_input:
-                        mem_tensor_ = m_t
+                if m_t.name == activation_name:
+                    mem_tensor_ = m_t
                     break
             if mem_tensor_ is not None:
-                np.frombuffer(activation.flatten().tobytes(),dtype=mem_tensor_.dtype).tofile(Path(self.out_path+f"/golden/{self.model_name}_{activation_name}_data.hex"))
+                np.frombuffer(activation.flatten().tobytes(), dtype=mem_tensor_.dtype).tofile(Path(self.out_path+f"/golden/{self.model_name}_{activation_name}_data.hex"))
                 _record_dump(mem_tensor_, "golden")
 
         # A node's output tensor is named "<model>_node_<id>_out", unless the node is a graph
