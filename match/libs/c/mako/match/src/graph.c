@@ -1,4 +1,9 @@
+#include <string.h>
 #include <${model_name}_graph.h>
+
+#define DUMP_MAIN_TENSORS 0
+#define USE_GOLDEN_INPUT_FOR_MAIN 0
+
 
 // DLTensor declarations
 % for tens_idx in range(max([len(node.inputs)+len(node.outputs) for node in nodes if node.fallback]+[0])):
@@ -223,15 +228,62 @@ int match_${model_name}_run_graph(
     ${node.name}_perf_cnt = (int)(end - start);
     // sum_kernel_comp_cyc += ${node.name}_perf_cnt;
     #endif
+    #if DUMP_MAIN_TENSORS
+    printf("[NODE_${node.node_id}_OUTPUT_START]\n");
+    % for out_idx, tens_out in enumerate(node.outputs):
+    { const uint32_t* p = (const uint32_t*)(${tens_out.get_pt});
+      for (int i = 0; i < ${tens_out.elems}; ++i) printf("0x%x\n", (unsigned int)p[i]); }
+    % endfor
+    printf("[NODE_${node.node_id}_OUTPUT_END]\n");
+    #endif
     % else:
     % for node_in in [inp__ for inp__ in node.inputs if inp__.is_constant]:
     ${node_in.name}_data = ${node_in.get_pt};
     % endfor
+    <% mid = node.fn_name.split("_")[-1] %>\
+    <% runtime_inputs = [inp__ for inp__ in node.inputs if not inp__.is_constant] %>\
+    #if USE_GOLDEN_INPUT_FOR_MAIN
+        % for inp_idx, node_in in enumerate(runtime_inputs):
+        #include "golden_main_${mid}_input${inp_idx}.h"
+        % endfor
+    #endif
+    #if __${model_name}_GRAPH_DEBUG__
+        #if USE_GOLDEN_INPUT_FOR_MAIN
+            % for inp_idx, node_in in enumerate(runtime_inputs):
+            #if __GOLDEN_MAIN_${mid}_INPUT${inp_idx}_AVAILABLE__
+            printf("[MATCH GRAPH] Mode: GOLDEN INPUT (main_${mid} input ${inp_idx} <- Golden Ground-Truth)\n");
+            #else
+            printf("[MATCH GRAPH] Mode: NO GOLDEN REFERENCE for main_${mid} input ${inp_idx} (keeping runtime value)\n");
+            #endif
+            % endfor
+        #else
+        printf("[MATCH GRAPH] Mode: NON-GOLDEN INPUT (Using Runtime Calculated Inputs for main_${mid})\n");
+        #endif
+    #endif
     #if __${model_name}_GRAPH_PROFILE__
     start = ${target.start_get_timestamp_api}();
     #endif
+    #if DUMP_MAIN_TENSORS
+    % for inp_idx, node_in in enumerate(runtime_inputs):
+    printf("[MAIN_${mid}_INPUT_${inp_idx}_START]\n");
+    const uint32_t* m${mid}_in${inp_idx} = (const uint32_t*)(${node_in.get_pt});
+    for (int i = 0; i < ${node_in.elems}; ++i) printf("0x%x\n", (unsigned int)m${mid}_in${inp_idx}[i]);
+    printf("[MAIN_${mid}_INPUT_${inp_idx}_END]\n");
+    % endfor
+    #endif
+
+    #if USE_GOLDEN_INPUT_FOR_MAIN
+        % for inp_idx, node_in in enumerate(runtime_inputs):
+        #if __GOLDEN_MAIN_${mid}_INPUT${inp_idx}_AVAILABLE__
+        typedef char golden_main_${mid}_input${inp_idx}_size_check[
+            (sizeof(golden_main_${mid}_input${inp_idx}) == ${node_in.elems * node_in.dtype.itemsize}) ? 1 : -1];
+        memcpy(${node_in.get_pt}, golden_main_${mid}_input${inp_idx}, ${node_in.elems * node_in.dtype.itemsize});
+        #endif
+        % endfor
+    #endif
+
     if( ${node.fn_name}(
-            % for inp_idx,node_in in enumerate([inp__ for inp__ in node.inputs if not inp__.is_constant]):
+            % for inp_idx,node_in in enumerate(runtime_inputs):
             ${"" if inp_idx==0 else ","}${node_in.get_pt}
             % endfor
             % for tens_out in node.outputs:
@@ -239,6 +291,15 @@ int match_${model_name}_run_graph(
             % endfor
         )
     ) return -1;
+    
+    #if DUMP_MAIN_TENSORS
+    printf("[NODE_${node.node_id}_OUTPUT_START]\n");
+    % for out_idx, tens_out in enumerate(node.outputs):
+    const uint32_t* node${node.node_id}_out = (const uint32_t*)(${tens_out.get_pt});
+    for (int i = 0; i < ${tens_out.elems}; ++i) printf("0x%x\n", (unsigned int)node${node.node_id}_out[i]);
+    % endfor
+    printf("[NODE_${node.node_id}_OUTPUT_END]\n");
+    #endif
     #ifdef USE_GPIO
     SWITCH_GPIO(gpio_test_1);
     #endif

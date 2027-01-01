@@ -414,5 +414,7 @@ void odl_fast_conv2d_bw_fp32_im2col(void* args) {
                 output_pt[base_out + i] = acc + bias_val;
             }
         }
+        //race condition filling im2col buffer
+        pi_cl_team_barrier(0);
     }
 }

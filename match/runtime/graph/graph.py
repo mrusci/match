@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import Any, Dict
+import json
 import numpy as np
 from match.runtime.graph.memplan import MatchMemoryPlanner
 from match.runtime.graph.tensor import MatchMemoryTensor
@@ -373,21 +374,62 @@ class MatchTVMGraphRuntime:
             Path(self.out_path+"/parameters").absolute().mkdir()
         if not Path(self.out_path+"/golden").absolute().is_dir():
             Path(self.out_path+"/golden").absolute().mkdir()
+        # tensor name -> {file, dir, elems, ...} for every reference dump written below,
+        # so downstream tooling never has to guess a filename from a node id
+        dumped_tensors = dict()
+        def _record_dump(mem_tensor, subdir):
+            dumped_tensors[mem_tensor.name] = {
+                "file": f"{self.model_name}_{mem_tensor.name}_data.hex",
+                "dir": subdir,
+                "elems": int(mem_tensor.elems),
+                "bytes": int(mem_tensor.elems * mem_tensor.dtype.itemsize),
+                "dtype": str(mem_tensor.dtype),
+                "shape": [int(d) for d in mem_tensor.shape],
+            }
         for mem_tensor in mem_tensors:
             if mem_tensor.stored_in_external_memory and mem_tensor.is_constant:
                 np.frombuffer(mem_tensor.constant_val.flatten().tobytes(),dtype="uint8").tofile(Path(self.out_path+f"/parameters/{self.model_name}_{mem_tensor.name}_data.hex"))
+                _record_dump(mem_tensor, "parameters")
             elif mem_tensor.stored_in_external_memory and mem_tensor.is_input:
                 np.frombuffer(activations[mem_tensor.name].flatten().tobytes(),dtype="uint8").tofile(Path(self.out_path+f"/parameters/{self.model_name}_{mem_tensor.name}_data.hex"))
+                _record_dump(mem_tensor, "parameters")
         for activation_name, activation in activations.items():
             mem_tensor_ = None
             for m_t in mem_tensors:
-                if m_t.name==activation_name:
-                    if not m_t.is_input:
-                        mem_tensor_ = m_t
+                if m_t.name == activation_name:
+                    mem_tensor_ = m_t
                     break
             if mem_tensor_ is not None:
-                np.frombuffer(activation.flatten().tobytes(),dtype=mem_tensor_.dtype).tofile(Path(self.out_path+f"/golden/{self.model_name}_{activation_name}_data.hex"))
-        
+                np.frombuffer(activation.flatten().tobytes(), dtype=mem_tensor_.dtype).tofile(Path(self.out_path+f"/golden/{self.model_name}_{activation_name}_data.hex"))
+                _record_dump(mem_tensor_, "golden")
+
+        # A node's output tensor is named "<model>_node_<id>_out", unless the node is a graph
+        # head, in which case it is renamed "<model>_out_<head_idx>" (see tens_name above).
+        # The head index is unrelated to the node id, so the mapping cannot be reconstructed
+        # from the filename alone -- emit it explicitly.
+        golden_index = {
+            "model_name": self.model_name,
+            "by_node": dict(),
+            "by_tensor": dumped_tensors,
+        }
+        for call_node in nodes:
+            if not call_node.outputs:
+                continue
+            out_tens = call_node.outputs[0]
+            entry = {
+                "node_id": int(call_node.node_id),
+                "tensor": out_tens.name,
+                "fallback": bool(call_node.fallback),
+            }
+            entry.update(dumped_tensors.get(out_tens.name, {"file": None, "dir": None}))
+            golden_index["by_node"][call_node.name] = entry
+        missing = [n for n, e in golden_index["by_node"].items() if e.get("file") is None]
+        with open(Path(self.out_path+"/golden/golden_index.json").absolute(), "w") as idx_f:
+            json.dump(golden_index, idx_f, indent=2)
+        print(f"[GOLDEN INDEX] Wrote golden/golden_index.json: {len(golden_index['by_node'])} nodes, "
+              f"{len(dumped_tensors)} reference dumps"
+              + (f", {len(missing)} nodes without a dump" if missing else ""))
+
         # compute the checksums in the correct data type            
         checksums = {}
         for activation_name, activation in activations.items():

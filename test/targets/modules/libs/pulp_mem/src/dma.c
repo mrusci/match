@@ -48,26 +48,45 @@ void dma_transfer_hwc_to_chw(DmaTransferConf conf){
   }
 }
 
+// The MCHAN command carries the transfer length in MCHAN_TRANSFER_LEN_SIZE bits (17 on v7,
+// i.e. at most 128 KiB - 1). A longer length overflows into the direction/flag bits and the
+// transfer is silently truncated (e.g. a 147456 B weight tile, possible with a large L1), so
+// longer transfers are split into chunks pushed under the same transfer id.
+#define MCHAN_MAX_CHUNK (1 << (MCHAN_TRANSFER_LEN_SIZE - 1))
+
 void dma_transfer_1d_async(DmaTransferConf conf) {
-  mchan_transfer_push_1d((mchan_transfer_t) {
-    .cmd = conf.length_1d_copy | (conf.dir << MCHAN_CMD_SHIFT_DIRECTION) | MCHAN_FLAGS_1D,
-    .size = conf.length_1d_copy,
-    .loc = conf.loc,
-    .ext = conf.ext,
-  });
+  int remaining = conf.length_1d_copy;
+  uint32_t loc = conf.loc, ext = conf.ext;
+  while (remaining > 0) {
+    int len = remaining > MCHAN_MAX_CHUNK ? MCHAN_MAX_CHUNK : remaining;
+    mchan_transfer_push_1d((mchan_transfer_t) {
+      .cmd = len | (conf.dir << MCHAN_CMD_SHIFT_DIRECTION) | MCHAN_FLAGS_1D,
+      .size = len,
+      .loc = loc,
+      .ext = ext,
+    });
+    loc += len; ext += len; remaining -= len;
+  }
 }
 
 void dma_transfer_2d_async(DmaTransferConf conf) {
-  const int size_2d = conf.number_of_1d_copies * conf.length_1d_copy;
-
-  mchan_transfer_push_2d((mchan_transfer_t) {
-    .cmd = size_2d | conf.dir << MCHAN_CMD_SHIFT_DIRECTION | MCHAN_FLAGS_2D,
-    .size = size_2d,
-    .loc = conf.loc,
-    .ext = conf.ext,
-    .ext_size_1d = conf.length_1d_copy,
-    .ext_stride_1d = conf.stride_1d
-  });
+  int rows_per_chunk = MCHAN_MAX_CHUNK / conf.length_1d_copy;
+  if (rows_per_chunk < 1) rows_per_chunk = 1;
+  int rows = conf.number_of_1d_copies;
+  uint32_t loc = conf.loc, ext = conf.ext;
+  while (rows > 0) {
+    int n = rows > rows_per_chunk ? rows_per_chunk : rows;
+    const int size_2d = n * conf.length_1d_copy;
+    mchan_transfer_push_2d((mchan_transfer_t) {
+      .cmd = size_2d | conf.dir << MCHAN_CMD_SHIFT_DIRECTION | MCHAN_FLAGS_2D,
+      .size = size_2d,
+      .loc = loc,
+      .ext = ext,
+      .ext_size_1d = conf.length_1d_copy,
+      .ext_stride_1d = conf.stride_1d
+    });
+    loc += size_2d; ext += n * conf.stride_1d; rows -= n;
+  }
 }
 
 void dma_transfer_3d_async(DmaTransferConf conf) {
